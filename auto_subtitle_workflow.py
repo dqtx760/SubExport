@@ -215,6 +215,8 @@ def _protected_spans(text: str) -> List[Tuple[int, int]]:
 
 
 _CLITIC_HEADS = "的得地了着吗呢吧啊"
+_PURPOSE_VERBS = r"(?:介绍|演示|说明|展示|解释|验证|讲解|分析|比较)"
+_PURPOSE_PHRASE = re.compile(r"(?<![未将原后向近本一再])来\s*" + _PURPOSE_VERBS)
 _ZH_COMPOUNDS = re.compile(
     r"(?:分享|系统|可以|安装|智能体|插件|主题|报错|分析|操作|示例|打开|博客|文章|开源|项目|"
     r"地址|配置|日常|场景|排查|负载|连接|同样|大家|自己|一定|东西|实现|已经|软件|视频|"
@@ -225,7 +227,9 @@ _ZH_COMPOUNDS = re.compile(
 def _choose_cut(text: str, spans: List[Tuple[int, int]]) -> Optional[int]:
     """挑选切点：不落在英文单词内部；尽量不劈开常见中文双字/三字词；按显示宽度求最均衡；尽量不把「的/了」这类虚词甩到下一行开头。"""
     n = len(text)
-    legal = [i for i in range(1, n) if not any(s < i < e for s, e in spans)]
+    purpose = [(m.start(), m.end()) for m in _PURPOSE_PHRASE.finditer(text)]
+    protected = spans + purpose
+    legal = [i for i in range(1, n) if not any(s < i < e for s, e in protected)]
     if not legal:
         return None
     balanced = [i for i in legal if i >= 3 and n - i >= 3]
@@ -235,8 +239,12 @@ def _choose_cut(text: str, spans: List[Tuple[int, int]]) -> Optional[int]:
     half = display_width(text) / 2
     zh_spans = [(m.start(), m.end()) for m in _ZH_COMPOUNDS.finditer(text)]
 
+    purpose_starts = {s for s, _ in purpose}
+
     def score(i: int) -> Tuple[float, int]:
         penalty = 1.5 if text[i] in _CLITIC_HEADS else 0.0
+        if i in purpose_starts:
+            penalty -= 1.0
         if any(s < i < e for s, e in zh_spans):
             penalty += 4.0
         return (abs(display_width(text[:i]) - half) + penalty, -i)
@@ -333,6 +341,22 @@ def split_into_single_line_slices(raw_text: str, start: int, duration: int, max_
 
 def _norm_for_match(text: str) -> str:
     return re.sub(r"[\s，。！？,.!?、]", "", text)
+
+
+def keep_purpose_verb_together(plan: List[Dict[str, Any]], max_width: float = 10) -> None:
+    """校正相邻识别片段的断句，保留时码并重算受影响的高亮。"""
+    for previous, following in zip(plan, plan[1:]):
+        left, right = previous["text"], following["text"]
+        gap = following["start"] - (previous["start"] + previous["duration"])
+        if (not left.endswith("来") or len(left) < 2 or not 0 <= gap <= 300_000
+                or display_width("来" + right) > max_width):
+            continue
+        joined = left + right
+        if not _PURPOSE_PHRASE.match(joined, len(left) - 1):
+            continue
+        for item, new_text in ((previous, left[:-1].rstrip()), (following, "来" + right)):
+            item["text"] = new_text
+            item["kw"], item["strength"] = extract_highlight_keyword(new_text)
 
 
 def _match_key(text: str) -> str:
@@ -730,11 +754,116 @@ def apply_cuts_to_draft(
     return sum(ce - cs for cs, ce in cuts)
 
 
+def cut_subtitle_interval(
+    data: Dict[str, Any], exact_text: str, start_us: Optional[int] = None,
+) -> Tuple[int, int]:
+    """以唯一匹配的指定字幕定位整段裁剪，返回裁剪区间。"""
+    materials = {m["id"]: m for m in data["materials"].get("texts", [])}
+    matches = [
+        segment
+        for track in data["tracks"] if track["type"] == "text"
+        for segment in track["segments"]
+        if _segment_text(segment, materials) == exact_text
+        and (start_us is None or segment["target_timerange"]["start"] == start_us)
+    ]
+    if len(matches) != 1:
+        raise ValueError("完整字幕未唯一匹配。请核对草稿、原文及起始微秒")
+    selected = matches[0]
+    span = selected["target_timerange"]
+    start, end = span["start"], span["start"] + span["duration"]
+    if start < 0 or end <= start or end > data["duration"]:
+        raise ValueError("目标字幕的时码无效")
+    if not any(
+        track["type"] == "video"
+        and any(s["target_timerange"]["start"] < end
+                and s["target_timerange"]["start"] + s["target_timerange"]["duration"] > start
+                for s in track["segments"])
+        for track in data["tracks"]
+    ):
+        raise ValueError("该字幕区间没有可裁剪的视频")
+
+    for track in data["tracks"]:
+        kept = []
+        for segment in track["segments"]:
+            if segment is selected:
+                continue
+            span = segment["target_timerange"]
+            a, b = span["start"], span["start"] + span["duration"]
+            if b <= start:
+                kept.append(segment)
+            elif a >= end:
+                span["start"] -= end - start
+                kept.append(segment)
+            elif track.get("name") != SFX_TRACK_NAME or a < start:
+                kept.extend(_split_segment_by_cuts(segment, [(start, end)], data,
+                                                   clone_refs=track["type"] == "video"))
+        track["segments"] = kept
+    data["duration"] -= end - start
+    return start, end
+
+
+def _write_draft_content(data: Dict[str, Any], json_file: Path, draft_dir: Path, verify: bool = False) -> None:
+    td = json_file.parent
+    content_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    with open(json_file, "wb") as f:
+        f.write(content_bytes)
+    if (Path(td) / "draft_content.json.bak").exists():
+        with open(Path(td) / "draft_content.json.bak", "wb") as f:
+            f.write(content_bytes)
+    if (Path(td) / "template-2.tmp").exists():
+        with open(Path(td) / "template-2.tmp", "wb") as f:
+            f.write(content_bytes)
+
+    enc_out = Path(td) / "enc"
+    subprocess.run([str(JY_DRAFTC), "-ec", td, "-o", str(enc_out), "--jy-dir", str(JY_INSTALL)], capture_output=True, check=True)
+
+    names = [name for name in ("draft_content.json", "draft_content.json.bak", "template-2.tmp")
+             if (draft_dir / name).exists()]
+    if verify:
+        checked = Path(td) / "checked"
+        subprocess.run([str(JY_DRAFTC), "-dc", str(enc_out), "-o", str(checked), "--jy-dir", str(JY_INSTALL)],
+                       capture_output=True, check=True)
+        if json.loads((checked / "draft_content.json").read_text(encoding="utf-8")) != data:
+            raise ValueError("加密后回读与预期不同，已中止写入")
+        if (draft_dir / ".locked").exists():
+            raise ValueError("草稿已在剪映中打开，已中止写入")
+        backups = Path(td) / "original"
+        backups.mkdir()
+        for name in names:
+            shutil.copy2(draft_dir / name, backups / name)
+    written = []
+    try:
+        for name in names:
+            written.append(name)
+            shutil.copy2(enc_out / "draft_content.json", draft_dir / name)
+    except OSError:
+        if verify:
+            for name in written:
+                shutil.copy2(backups / name, draft_dir / name)
+        raise
+
+
+def _reopen_draft(draft_name: str) -> None:
+    from pyJianYingDraft.jianying_controller import JianyingController, ControlFinder
+
+    try:
+        ctl = JianyingController(keep_topmost=True)
+        if ctl.app_status == "home":
+            draft_text = ctl.app.TextControl(searchDepth=2, Compare=ControlFinder.desc_matcher(f"HomePageDraftTitle:{draft_name}", exact=True))
+            if draft_text.Exists(2):
+                btn = draft_text.GetParentControl()
+                btn.Click(simulateMove=False)
+        ctl.release_topmost()
+    except Exception:
+        pass
+
 def execute_one_click_optimization(
     draft_name_or_path: Optional[str] = None,
     is_vertical: Optional[bool] = None,
     restore_lines: Optional[List[str]] = None,
     trim_silence: bool = True,
+    cut_subtitle: Optional[str] = None,
+    cut_start_us: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     一键极速执行全套字幕优化闭环（含自动剪气口 + 横竖屏自适配 + 字幕样式 + 动效音效 + +7dB）
@@ -755,7 +884,7 @@ def execute_one_click_optimization(
     print(f"🚀 开始极速优化剪映草稿: 【{draft_name}】...")
 
     # 2. UI 自动化释放剪映内存锁（必须确认回到主页且 .locked 消失，避免剪映退出时用内存旧状态覆盖磁盘）
-    from pyJianYingDraft.jianying_controller import JianyingController, ControlFinder
+    from pyJianYingDraft.jianying_controller import JianyingController
     ctl = None
     try:
         ctl = JianyingController(keep_topmost=True)
@@ -785,6 +914,17 @@ def execute_one_click_optimization(
         json_file = Path(td) / "draft_content.json"
         with open(json_file, "r", encoding="utf-8") as f:
             data = json.load(f)
+
+        if cut_subtitle is not None:
+            try:
+                start, end = cut_subtitle_interval(data, cut_subtitle, cut_start_us)
+                _write_draft_content(data, json_file, draft_dir, verify=True)
+            except ValueError as exc:
+                return {"status": "error", "message": str(exc)}
+            finally:
+                _reopen_draft(draft_name)
+            return {"status": "success", "draft_name": draft_name, "cut_start_us": start,
+                    "cut_end_us": end, "duration_us": data["duration"]}
 
         # 4. 人声音量增益 +7.0 dB（覆盖全部视频主片段）
         video_track = next((tr for tr in data["tracks"] if tr.get("type") == "video" and tr.get("segments")), None)
@@ -853,6 +993,8 @@ def execute_one_click_optimization(
                     "strength": strength,
                     "seg_idx": len(plan),
                 })
+
+        keep_purpose_verb_together(plan)
 
         # 阶段 1.5：自动剪气口（Jump-Cut：裁剪 >=0.30s 静音停顿，保留 100ms 自然呼吸）
         cuts_applied: List[Tuple[int, int]] = []
@@ -1041,37 +1183,9 @@ def execute_one_click_optimization(
         if max_end > 0:
             data["duration"] = max_end
 
-        # 7. 加密并多副本同步覆盖
-        content_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        with open(json_file, "wb") as f:
-            f.write(content_bytes)
-        if (Path(td) / "draft_content.json.bak").exists():
-            with open(Path(td) / "draft_content.json.bak", "wb") as f:
-                f.write(content_bytes)
-        if (Path(td) / "template-2.tmp").exists():
-            with open(Path(td) / "template-2.tmp", "wb") as f:
-                f.write(content_bytes)
+        _write_draft_content(data, json_file, draft_dir)
 
-        enc_out = Path(td) / "enc"
-        subprocess.run([str(JY_DRAFTC), "-ec", td, "-o", str(enc_out), "--jy-dir", str(JY_INSTALL)], capture_output=True, check=True)
-
-        shutil.copy2(enc_out / "draft_content.json", draft_dir / "draft_content.json")
-        if (draft_dir / "draft_content.json.bak").exists():
-            shutil.copy2(enc_out / "draft_content.json", draft_dir / "draft_content.json.bak")
-        if (draft_dir / "template-2.tmp").exists():
-            shutil.copy2(enc_out / "draft_content.json", draft_dir / "template-2.tmp")
-
-    # 8. UI 自动化即时重新打开
-    try:
-        ctl = JianyingController(keep_topmost=True)
-        if ctl.app_status == "home":
-            draft_text = ctl.app.TextControl(searchDepth=2, Compare=ControlFinder.desc_matcher(f"HomePageDraftTitle:{draft_name}", exact=True))
-            if draft_text.Exists(2):
-                btn = draft_text.GetParentControl()
-                btn.Click(simulateMove=False)
-        ctl.release_topmost()
-    except Exception:
-        pass
+    _reopen_draft(draft_name)
 
     cost = round(time.time() - start_ts, 2)
     print(f"✨ 极速优化完成！总耗时: {cost} 秒，原工程已在剪映中即刻刷新！")
@@ -1123,7 +1237,16 @@ def main():
     parser.add_argument("--no-trim-silence", action="store_true", help="跳过自动剪气口（默认开启自动裁剪 >=0.30s 静音停顿）")
     parser.add_argument("--restore-lines", type=str, default=None,
                         help='原始台词 JSON 文件（{"lines": [...]}）：先把已被切碎的草稿还原成整句，再重新排版')
+    parser.add_argument("--cut-subtitle", help="按完整字幕原文剪掉这一句的画面和声音")
+    parser.add_argument("--cut-subtitle-start-us", type=int, help="有同文重复时，用起始微秒精确定位")
     args = parser.parse_args()
+    if args.cut_subtitle_start_us is not None and args.cut_subtitle is None:
+        parser.error("--cut-subtitle-start-us 必须与 --cut-subtitle 一起使用")
+    if args.cut_subtitle is not None:
+        if not args.draft or not args.cut_subtitle.strip():
+            parser.error("--cut-subtitle 需要 --draft 和非空的完整原文")
+        if args.probe or args.horizontal or args.vertical or args.restore_lines or args.no_trim_silence:
+            parser.error("--cut-subtitle 是增量模式，不能与探测或整片优化参数一起使用")
 
     if args.probe:
         print(json.dumps(inspect_draft_orientation(args.draft), ensure_ascii=False, indent=2))
@@ -1145,6 +1268,8 @@ def main():
         is_vertical=is_vertical,
         restore_lines=restore_lines,
         trim_silence=not args.no_trim_silence,
+        cut_subtitle=args.cut_subtitle,
+        cut_start_us=args.cut_subtitle_start_us,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if res.get("status") != "success":
