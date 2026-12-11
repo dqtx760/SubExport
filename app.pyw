@@ -12,7 +12,26 @@ from tkinter import ttk, messagebox, filedialog
 # 基础路径定义
 CURRENT_DIR = Path(__file__).resolve().parent
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local")))
-DRAFT_ROOT = LOCALAPPDATA / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+def _resolve_draft_root() -> Path:
+    """自动解析剪映草稿目录：优先读 globalSetting 中的 currentCustomDraftPath，
+    未配置或路径失效时回退默认路径（与 auto_subtitle_workflow.py 逻辑一致）。"""
+    default_root = LOCALAPPDATA / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+    cfg = LOCALAPPDATA / "JianyingPro" / "User Data" / "Config" / "globalSetting"
+    try:
+        if cfg.exists():
+            for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("currentCustomDraftPath="):
+                    raw = line.split("=", 1)[1].strip().replace("\\\\", "\\")
+                    if raw:
+                        p = Path(raw)
+                        if p.exists() and p.is_dir():
+                            return p
+    except Exception:
+        pass
+    return default_root
+
+
+DRAFT_ROOT = _resolve_draft_root()
 APP_DIR = LOCALAPPDATA / "JianYingSubtitleExporter"
 CONFIG_FILE = APP_DIR / "config.json"
 
@@ -399,12 +418,14 @@ class SubtitleExporterApp(tk.Tk):
         for item in self.tree.get_children():
             self.tree.delete(item)
 
-        if not DRAFT_ROOT.exists():
-            self.status_lbl.config(text="⚠️ 未找到剪映草稿目录", fg="#ff5c5c")
+        # 每次刷新都重新解析，改过剪映草稿目录后点刷新即可生效，无需重启
+        draft_root = _resolve_draft_root()
+        if not draft_root.exists():
+            self.status_lbl.config(text=f"⚠️ 未找到草稿目录: {draft_root}", fg="#ff5c5c")
             return
 
         projects = []
-        for p in DRAFT_ROOT.iterdir():
+        for p in draft_root.iterdir():
             if p.is_dir() and (p / "draft_content.json").exists():
                 projects.append({
                     "name": p.name,

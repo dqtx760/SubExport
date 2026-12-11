@@ -32,7 +32,28 @@ PRESETS_DIR = CURRENT_DIR / "engine" / "presets"
 PRESETS_DIR.mkdir(parents=True, exist_ok=True)
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
 DESKTOP_DIR = Path.home() / "Desktop"
-DRAFT_ROOT = LOCALAPPDATA / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+
+
+def _resolve_draft_root() -> Path:
+    """解析剪映草稿根目录：优先读剪映自身配置 currentCustomDraftPath，
+    未配置或路径失效时回退默认目录。与 auto_subtitle_workflow.py / app.pyw 保持一致。"""
+    default_root = LOCALAPPDATA / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+    cfg = LOCALAPPDATA / "JianyingPro" / "User Data" / "Config" / "globalSetting"
+    try:
+        if cfg.exists():
+            for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("currentCustomDraftPath="):
+                    raw = line.split("=", 1)[1].strip().replace("\\\\", "\\")
+                    if raw:
+                        p = Path(raw)
+                        if p.exists() and p.is_dir():
+                            return p
+    except Exception:
+        pass
+    return default_root
+
+
+DRAFT_ROOT = _resolve_draft_root()
 JY_DRAFTC_EXE = CURRENT_DIR / "bin" / "jy-draftc.exe"
 
 # 备选 jy-draftc 路径
@@ -72,26 +93,28 @@ def format_srt_time(us: int) -> str:
 
 
 def resolve_draft_dir(draft_name_or_path: Optional[str] = None) -> Path:
-    """解析并定位目标剪映草稿目录，默认返回最后一次修改的最新草稿"""
-    if not DRAFT_ROOT.exists():
-        raise FileNotFoundError(f"剪映草稿根目录不存在: {DRAFT_ROOT}")
+    """解析并定位目标剪映草稿目录，默认返回最后一次修改的最新草稿。
+    每次调用都重新解析根目录，确保 MCP 长驻期间用户改了剪映草稿路径也能即时生效。"""
+    draft_root = _resolve_draft_root()
+    if not draft_root.exists():
+        raise FileNotFoundError(f"剪映草稿根目录不存在: {draft_root}")
 
     if draft_name_or_path:
         p = Path(draft_name_or_path)
         if p.is_dir():
             return p
-        candidate = DRAFT_ROOT / draft_name_or_path
+        candidate = draft_root / draft_name_or_path
         if candidate.is_dir():
             return candidate
         raise FileNotFoundError(f"未找到指定的草稿项目: {draft_name_or_path}")
 
     # 查找所有有效草稿项目，按最后修改时间倒序排列
     drafts = [
-        d for d in DRAFT_ROOT.iterdir()
+        d for d in draft_root.iterdir()
         if d.is_dir() and not d.name.startswith(".") and (d / "draft_content.json").exists()
     ]
     if not drafts:
-        raise FileNotFoundError(f"在 {DRAFT_ROOT} 中未找到任何草稿项目")
+        raise FileNotFoundError(f"在 {draft_root} 中未找到任何草稿项目")
 
     latest = max(drafts, key=lambda p: p.stat().st_mtime)
     return latest

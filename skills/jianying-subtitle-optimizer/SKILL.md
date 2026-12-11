@@ -38,6 +38,8 @@ description: 剪映视频字幕智能校对、样式精排与音画动效包装�
 
 ## ⚡ 极速执行通道（优先推荐，1 条命令 5 秒端到端完成）
 
+> **【2026-12-11 草稿路径铁律】绝不假设草稿在默认目录**：用户可在剪映设置里把草稿位置改到任意盘（如 `D:\JianyingDrafts\JianyingPro Drafts`），默认目录 `%LOCALAPPDATA%\JianyingPro\User Data\Projects\com.lveditor.draft` 此时往往是**空壳目录**（只剩 `.recycle_bin`/元数据），直接扫描会误报"无草稿"。正确做法：所有路径解析统一走 `_resolve_draft_root()` —— 优先读剪映配置 `%LOCALAPPDATA%\JianyingPro\User Data\Config\globalSetting` 里的 `currentCustomDraftPath`（注意配置里是双反斜杠 `D:\\...`，要 `.replace("\\\\","\\")`），路径失效才回退默认目录，且**每次调用都重新解析**（MCP 长驻期间用户改路径也能即时生效）。该逻辑已在 `auto_subtitle_workflow.py`、`mcp_server.py`、`engine/utils/formatters.py`、`app.pyw` 四个入口统一实现。**排查"刷新不到草稿/无草稿"时，第一步先确认这四个文件的解析逻辑都在，而不是去加"手动指定草稿目录"功能**——剪映自己会写配置，跟着读即可，用户零配置。
+
 当用户要求“**优化字幕**”、“**调整字幕**”、“**套用基础字幕**”、“**校对并包装**”或“**剪辑最新视频**”时，**严禁现场临时手写数百行 Python 脚本**，必须严格遵循以下**两步法**：
 
 ### 第 0 步：先探测画幅，再提问确认横/竖屏（2026-11-12 新增铁律）

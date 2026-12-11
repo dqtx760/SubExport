@@ -18,6 +18,24 @@ def find_draft_content_path(draft_path: str) -> Optional[str]:
 
 
 # ----------------- 路径自动探测 -----------------
+def _read_jianying_custom_draft_root(local_app_data: Optional[str]) -> Optional[str]:
+    """读取剪映 globalSetting 里的 currentCustomDraftPath（用户在剪映里改过的草稿位置）。
+    路径存在且是目录才返回，否则返回 None 走后续默认探测。"""
+    if not local_app_data:
+        return None
+    cfg = os.path.join(local_app_data, "JianyingPro", "User Data", "Config", "globalSetting")
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("currentCustomDraftPath="):
+                    raw = line.split("=", 1)[1].strip().replace("\\\\", "\\")
+                    if raw and os.path.isdir(raw):
+                        return raw
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def get_default_drafts_root() -> str:
     """自动探测剪映草稿目录 (Windows / macOS 跨平台)"""
     import sys as _sys
@@ -62,6 +80,11 @@ def get_default_drafts_root() -> str:
         # ---- Windows ----
         local_app_data = os.environ.get("LOCALAPPDATA")
         user_profile = os.environ.get("USERPROFILE")
+
+        # 优先读剪映自身配置的自定义草稿目录（用户可在剪映里改位置）
+        custom_root = _read_jianying_custom_draft_root(local_app_data)
+        if custom_root:
+            return custom_root
 
         if local_app_data:
             candidates.extend(

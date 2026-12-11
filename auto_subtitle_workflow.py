@@ -35,7 +35,27 @@ if ENGINE_DIR.exists() and str(ENGINE_DIR) not in sys.path:
 
 SFX_DIR = CURRENT_DIR / "assets" / "sfx"
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-DRAFT_ROOT = LOCALAPPDATA / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+
+
+def _resolve_draft_root() -> Path:
+    """优先读取剪映 globalSetting 中的 currentCustomDraftPath，未配置或不存在时回退默认路径。"""
+    default_root = LOCALAPPDATA / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+    cfg = LOCALAPPDATA / "JianyingPro" / "User Data" / "Config" / "globalSetting"
+    try:
+        if cfg.exists():
+            for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("currentCustomDraftPath="):
+                    raw = line.split("=", 1)[1].strip().replace("\\\\", "\\")
+                    if raw:
+                        p = Path(raw)
+                        if p.exists() and p.is_dir():
+                            return p
+    except Exception:
+        pass
+    return default_root
+
+
+DRAFT_ROOT = _resolve_draft_root()
 JY_DRAFTC = CURRENT_DIR / "bin" / "jy-draftc.exe"
 JY_INSTALL = Path(r"C:\Users\Administrator\AppData\Local\JianyingPro\Apps\8.9.0.13361")
 
@@ -158,6 +178,8 @@ _TERM_FIXES = (
     (re.compile(r"(?i)(?<![A-Za-z0-9])chat\s*gpt(?![A-Za-z0-9])"), "ChatGPT"),
     # 历史遗留：旧引擎曾把 chatgpt 切成 cha/tgpt，手工合并后常留下 chaGPT 这种残形
     (re.compile(r"(?i)(?<![A-Za-z0-9])cha\s*gpt(?![A-Za-z0-9])"), "ChatGPT"),
+    # 口播 AI 工具场景：剪映把「这个 GPT / 一个 GPT」的 GPT 误听成 BT（B/G 发音相近）
+    (re.compile(r"(?<![A-Za-z0-9])BT(?![A-Za-z0-9])"), "GPT"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])open\s*wrt(?![A-Za-z0-9])"), "OpenWrt"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])w\s*r\s*t(?![A-Za-z0-9])"), "OpenWrt"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])git\s+hub(?![A-Za-z0-9])"), "GitHub"),
@@ -167,6 +189,14 @@ _TERM_FIXES = (
     (re.compile(r"你的\s*[iI]\s*(?=[就可以能来会])"), "你的AI"),
     # 硬件型号：剪映/Whisper 常把「影石 Link 2 Pro」误听成「萤石的leak2Pro」「影持的立卡2」
     (re.compile(r"(?i)[萤影][石持诗]的?\s*(?:leak|link|liquor|立卡|里克)\s*2\s*(?:pro|por)?"), "影石 Link 2 Pro"),
+    # 常见软件界面误听：「桌面版」误听为「桌面板」
+    (re.compile(r"桌面板"), "桌面版"),
+    # Antigravity / Powertools / Gemini 4 系列模型常见误听
+    (re.compile(r"(?i)(?<![A-Za-z0-9])integrity(?![A-Za-z0-9])"), "Antigravity"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])power\s*tools(?![A-Za-z0-9])"), "Powertools"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])gemini\s*neo(?![A-Za-z0-9])"), "Gemini Neon"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])gemini\s*combo(?![A-Za-z0-9])"), "Gemini Carbon"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])harden(?![A-Za-z0-9])"), "Hydrogen"),
 )
 
 
@@ -220,7 +250,9 @@ _PURPOSE_PHRASE = re.compile(r"(?<![未将原后向近本一再])来\s*" + _PURP
 _ZH_COMPOUNDS = re.compile(
     r"(?:分享|系统|可以|安装|智能体|插件|主题|报错|分析|操作|示例|打开|博客|文章|开源|项目|"
     r"地址|配置|日常|场景|排查|负载|连接|同样|大家|自己|一定|东西|实现|已经|软件|视频|"
-    r"电脑|手机|工具|工作流|自动化|提示词|摄像头|路由器|磁盘|情况|新手|小白|门槛|程度|的话)"
+    r"电脑|手机|工具|工作流|自动化|提示词|摄像头|路由器|磁盘|情况|新手|小白|门槛|程度|的话|"
+    r"这个|修改|那个|这个|一个|修改|点击|选择|下面|上面|然后|之后|默认|问题|文件|方法|正常|发送|"
+    r"调用|现在|桌面版|技能|生成|封面|符号|发现|更新|频繁|注意|速度|消耗|额度|主力|推理)"
 )
 
 
@@ -357,6 +389,35 @@ def keep_purpose_verb_together(plan: List[Dict[str, Any]], max_width: float = 10
         for item, new_text in ((previous, left[:-1].rstrip()), (following, "来" + right)):
             item["text"] = new_text
             item["kw"], item["strength"] = extract_highlight_keyword(new_text)
+
+
+# 句首助词归位：这些字语法上必须附着在前一个实词后，绝不能单独做切片开头。
+# 只收结构/时态助词（了的地得着过），不收「还/也/就/都/而/但」等可作句首的副词连词。
+_LEADING_PARTICLES = "了的地得着过"
+_NOT_PREV_END = set("了的地得着过是在把被和与及或而但也就都才又再只从到给让向对为以之其")
+
+
+def move_leading_particle_to_prev(plan: List[Dict[str, Any]], max_width: float = 10) -> None:
+    """把被切到下一句开头的助词（了/的/地/得/着/过）归还到上一句结尾。
+
+    典型：['你电脑里是不是也装', '了Claude Codex'] -> ['你电脑里是不是也装了', 'Claude Codex']
+    只处理句首单字助词且前句以实词收尾的情况，避免误伤
+    「还得重装」「还有一个」「就是我们用」等正常口语起头。
+    时码不动（仅改 text），并同步重算两句高亮 kw，样式生成处按 find 自动定位。
+    """
+    for previous, following in zip(plan, plan[1:]):
+        left, right = previous["text"], following["text"]
+        if not right or right[0] not in _LEADING_PARTICLES:
+            continue
+        if len(right) < 2 or not left or left[-1] in _NOT_PREV_END:
+            continue
+        particle = right[0]
+        new_left, new_right = left + particle, right[1:]
+        if display_width(new_left) > max_width or display_width(new_right) < 2:
+            continue
+        previous["text"], following["text"] = new_left, new_right
+        previous["kw"], previous["strength"] = extract_highlight_keyword(new_left)
+        following["kw"], following["strength"] = extract_highlight_keyword(new_right)
 
 
 def _match_key(text: str) -> str:
@@ -639,6 +700,41 @@ def compute_timeline_cuts(
         if ok:
             safe_cuts.append((cs, ce))
     return safe_cuts
+
+
+def merge_cuts(cuts: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """合并多来源的裁剪区间（重叠/相邻合并），供静音检测与字幕间隙检测共用。"""
+    if not cuts:
+        return []
+    ordered = sorted(cuts)
+    merged = [[ordered[0][0], ordered[0][1]]]
+    for cs, ce in ordered[1:]:
+        if cs <= merged[-1][1] + 33_333:  # 相邻 1 帧内视为重叠
+            merged[-1][1] = max(merged[-1][1], ce)
+        else:
+            merged.append([cs, ce])
+    return [(a, b) for a, b in merged]
+
+
+def compute_gap_cuts(
+    plan: List[Dict[str, Any]],
+    min_gap_us: int = 300_000,
+    keep_breath_us: int = 80_000,
+) -> List[Tuple[int, int]]:
+    """基于字幕间隙生成裁剪区间：相邻字幕间 >=0.30s 的空隙视为无台词气口（含呼吸声），
+    剪掉中段、两端共保留 80ms 自然呼吸。切点严格落在间隙内部，绝不吃字幕。
+    这是 silencedetect -34dB 抓不到呼吸声时的兜底（呼吸声通常 > -34dB 被判为有声）。"""
+    items = sorted(plan, key=lambda x: x["start"])
+    cuts: List[Tuple[int, int]] = []
+    pad = keep_breath_us // 2
+    for prev, nxt in zip(items, items[1:]):
+        prev_end = prev["start"] + prev["duration"]
+        gap = nxt["start"] - prev_end
+        if gap >= min_gap_us:
+            cs, ce = prev_end + pad, nxt["start"] - pad
+            if ce - cs >= 150_000:
+                cuts.append((cs, ce))
+    return cuts
 
 
 def _clone_extra_refs(data: Dict[str, Any], old_refs: List[str]) -> List[str]:
@@ -995,6 +1091,7 @@ def execute_one_click_optimization(
                 })
 
         keep_purpose_verb_together(plan)
+        move_leading_particle_to_prev(plan)
 
         # 阶段 1.5：自动剪气口（Jump-Cut：裁剪 >=0.30s 静音停顿，保留 100ms 自然呼吸）
         cuts_applied: List[Tuple[int, int]] = []
@@ -1004,7 +1101,10 @@ def execute_one_click_optimization(
             v_path = Path(videos_mat[0]["path"]) if videos_mat and videos_mat[0].get("path") else None
             if v_path and v_path.exists():
                 src_silences = detect_source_silences(v_path)
-                cuts_applied = compute_timeline_cuts(video_track["segments"], src_silences, plan)
+                silence_cuts = compute_timeline_cuts(video_track["segments"], src_silences, plan)
+                # 字幕间隙兜底：抓 silencedetect -34dB 漏掉的呼吸/喘气声（> -34dB 被判为有声）
+                gap_cuts = compute_gap_cuts(plan)
+                cuts_applied = merge_cuts(silence_cuts + gap_cuts)
                 if cuts_applied:
                     trimmed_us = apply_cuts_to_draft(data, cuts_applied, plan, text_track)
 
